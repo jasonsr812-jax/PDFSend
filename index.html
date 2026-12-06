@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>FCUS Send</title>
+<meta name="theme-color" content="#1565c0">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#fff;color:#1a1a1a;min-height:100vh;display:flex;flex-direction:column}
+  header{background:#1565c0;color:#fff;padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+  header h1{margin:0;font-size:22px;font-weight:600}
+  .status{display:flex;align-items:center;gap:8px;font-size:15px;background:rgba(255,255,255,.15);padding:6px 12px;border-radius:20px;cursor:pointer;border:0;color:#fff}
+  .install{border:0;background:#fff;color:#1565c0;font-weight:600;font-size:15px;padding:7px 14px;border-radius:20px;margin-left:auto}
+  .dot{width:12px;height:12px;border-radius:50%;background:#bbb}
+  .dot.ok{background:#4caf50}.dot.wait{background:#ffb300}.dot.bad{background:#e53935}
+  main{flex:1;padding:24px;max-width:760px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:20px}
+  .pick{border:3px dashed #90caf9;border-radius:16px;padding:28px;text-align:center;font-size:20px;color:#1565c0;background:#f5f9ff;cursor:pointer}
+  .pick:active{background:#e3f0ff}
+  ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+  li{display:flex;align-items:center;gap:12px;border:1px solid #ddd;border-radius:12px;padding:12px 14px;font-size:17px}
+  li .name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  li .size{color:#777;font-size:14px}
+  li .st{font-size:14px;min-width:70px;text-align:right}
+  li .st.done{color:#2e7d32;font-weight:600}li .st.err{color:#c62828;font-weight:600}
+  li button{border:0;background:#eee;border-radius:8px;width:36px;height:36px;font-size:18px}
+  .send{border:0;border-radius:16px;background:#1565c0;color:#fff;font-size:26px;font-weight:600;padding:26px;width:100%}
+  .send:disabled{background:#b0bec5}
+  .send:active:not(:disabled){background:#0d47a1}
+  .msg{text-align:center;font-size:17px;min-height:24px}
+  .msg.ok{color:#2e7d32}.msg.err{color:#c62828}
+  dialog{border:0;border-radius:16px;padding:24px;width:min(420px,90vw);box-shadow:0 10px 40px rgba(0,0,0,.3)}
+  dialog h2{margin:0 0 8px}
+  dialog p{color:#555;margin:0 0 16px}
+  dialog input{width:100%;font-size:32px;letter-spacing:6px;text-align:center;text-transform:uppercase;padding:10px;border:2px solid #90caf9;border-radius:10px}
+  .row{display:flex;gap:10px;margin-top:16px}
+  .row button{flex:1;font-size:18px;padding:12px;border-radius:10px;border:0;background:#eee}
+  .row button.primary{background:#1565c0;color:#fff}
+</style>
+</head>
+<body>
+<header>
+  <h1>FCUS Send</h1>
+  <button class="install" id="installBtn" hidden>Install app</button>
+  <button class="status" id="statusBtn" title="Change pairing code"><span class="dot" id="dot"></span><span id="statusText">Not paired</span></button>
+</header>
+<main>
+  <label class="pick" id="pick">📄 Tap to choose PDF(s)
+    <input type="file" id="file" accept="application/pdf,.pdf" multiple hidden>
+  </label>
+  <ul id="list"></ul>
+  <button class="send" id="send" disabled>Send to PC</button>
+  <div class="msg" id="msg"></div>
+</main>
+
+<dialog id="pairDlg">
+  <h2>Pair with PC</h2>
+  <p>Type the code shown on the PC receiver.</p>
+  <input id="codeIn" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
+  <div class="row"><button id="pairCancel">Cancel</button><button class="primary" id="pairOk">Pair</button></div>
+</dialog>
+
+<script src="peerjs.min.js"></script>
+<script>
+const PREFIX = 'fcus-send-';
+const SRV = new URLSearchParams(location.search).get('srv');
+const PEER_OPTS = SRV ? {host:SRV.split(':')[0], port:+SRV.split(':')[1], path:'/', secure:false} : {};
+
+const CHUNK = 64 * 1024;
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); } catch(e){} }
+};
+
+let code = store.get('pairCode');
+let peer = null, conn = null, files = [], sending = false;
+
+function setStatus(state, text){
+  $('dot').className = 'dot ' + state;
+  $('statusText').textContent = text;
+}
+function msg(text, cls){ $('msg').textContent = text; $('msg').className = 'msg ' + (cls||''); }
+function fmt(n){ return n > 1048576 ? (n/1048576).toFixed(1)+' MB' : Math.max(1,Math.round(n/1024))+' KB'; }
+
+function render(){
+  const ul = $('list'); ul.innerHTML = '';
+  files.forEach((f,i) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="name"></span><span class="size">${fmt(f.file.size)}</span><span class="st ${f.cls||''}">${f.st||''}</span>`;
+    li.querySelector('.name').textContent = f.file.name;
+    if (!sending){
+      const b = document.createElement('button'); b.textContent = '✕';
+      b.onclick = () => { files.splice(i,1); render(); };
+      li.appendChild(b);
+    }
+    ul.appendChild(li);
+  });
+  $('send').disabled = sending || !files.some(f => f.cls !== 'done');
+}
+
+$('file').onchange = e => {
+  for (const f of e.target.files) files.push({file:f});
+  e.target.value = '';
+  msg('');
+  render();
+};
+
+// ---- connection ----
+function startPeer(){
+  if (peer) return;
+  peer = new Peer(PEER_OPTS);
+  peer.on('open', () => connect());
+  peer.on('disconnected', () => { setStatus('wait','Reconnecting…'); setTimeout(()=>{ try{peer.reconnect();}catch(e){} }, 2000); });
+  peer.on('error', err => {
+    if (err.type === 'peer-unavailable'){
+      setStatus('bad','PC not found');
+      setTimeout(connect, 5000);
+    } else if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error'){
+      setStatus('bad','No internet');
+    }
+  });
+}
+
+function connect(){
+  if (!code){ setStatus('', 'Not paired'); return; }
+  if (!peer || peer.disconnected || peer.destroyed) return;
+  if (conn && conn.open) return;
+  setStatus('wait','Connecting…');
+  conn = peer.connect(PREFIX + code, {reliable:true, serialization:'binary'});
+  conn.on('open', () => setStatus('ok','PC connected'));
+  conn.on('close', () => { setStatus('bad','PC disconnected'); conn = null; setTimeout(connect, 3000); });
+  conn.on('data', onData);
+}
+
+let waiters = {};
+function onData(d){
+  if (d && d.type === 'ack' && waiters[d.id]) { waiters[d.id](d); delete waiters[d.id]; }
+}
+
+function waitDrain(){
+  return new Promise(res => {
+    const dc = conn.dataChannel;
+    if (!dc || dc.bufferedAmount < 1024*1024) return res();
+    const t = setInterval(() => { if (!dc || dc.bufferedAmount < 256*1024){ clearInterval(t); res(); } }, 30);
+  });
+}
+
+async function sendOne(item){
+  const id = Date.now() + '-' + Math.random().toString(36).slice(2,8);
+  const buf = await item.file.arrayBuffer();
+  const total = Math.ceil(buf.byteLength / CHUNK) || 1;
+  conn.send({type:'start', id, name:item.file.name, size:buf.byteLength, total});
+  for (let i = 0; i < total; i++){
+    if (!conn || !conn.open) throw new Error('Lost connection');
+    await waitDrain();
+    conn.send({type:'chunk', id, i, data: buf.slice(i*CHUNK, (i+1)*CHUNK)});
+    item.st = Math.round((i+1)/total*100) + '%'; render();
+  }
+  const ack = new Promise((res, rej) => {
+    waiters[id] = res;
+    setTimeout(() => { if (waiters[id]) { delete waiters[id]; rej(new Error('PC did not confirm')); } }, 30000);
+  });
+  conn.send({type:'end', id});
+  const a = await ack;
+  if (!a.ok) throw new Error('PC reported a problem');
+}
+
+$('send').onclick = async () => {
+  if (!code){ openPair(); return; }
+  if (!conn || !conn.open){ msg('Not connected to the PC. Check the receiver is open on the PC.', 'err'); connect(); return; }
+  sending = true; msg('Sending…'); render();
+  let ok = 0, bad = 0;
+  for (const item of files){
+    if (item.cls === 'done') continue;
+    item.cls = ''; item.st = '0%'; render();
+    try { await sendOne(item); item.cls = 'done'; item.st = 'Sent ✓'; ok++; }
+    catch(e){ item.cls = 'err'; item.st = 'Failed'; bad++; }
+    render();
+  }
+  sending = false; render();
+  if (bad) msg(`${ok} sent, ${bad} failed. Tap Send to retry.`, 'err');
+  else { msg(ok === 1 ? 'Sent to PC ✓' : `${ok} files sent to PC ✓`, 'ok'); setTimeout(() => { files = files.filter(f => f.cls !== 'done'); render(); }, 4000); }
+};
+
+// ---- pairing ----
+function openPair(){ $('codeIn').value = code || ''; $('pairDlg').showModal(); setTimeout(()=>$('codeIn').focus(), 50); }
+$('statusBtn').onclick = openPair;
+$('pairCancel').onclick = () => $('pairDlg').close();
+$('pairOk').onclick = () => {
+  const c = $('codeIn').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
+  if (c.length < 4) { $('codeIn').focus(); return; }
+  code = c; store.set('pairCode', c);
+  $('pairDlg').close();
+  if (conn) { try{ conn.close(); }catch(e){} conn = null; }
+  connect();
+};
+$('codeIn').addEventListener('keydown', e => { if (e.key === 'Enter') $('pairOk').click(); });
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && peer){
+    if (peer.disconnected) { try{peer.reconnect();}catch(e){} }
+    else connect();
+  }
+});
+
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; $('installBtn').hidden = false; });
+$('installBtn').onclick = async () => { if (!installEvt) return; installEvt.prompt(); await installEvt.userChoice; installEvt = null; $('installBtn').hidden = true; };
+window.addEventListener('appinstalled', () => { $('installBtn').hidden = true; });
+
+startPeer();
+if (!code) openPair();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
